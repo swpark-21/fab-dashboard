@@ -32,6 +32,212 @@ SAMPLE_ALARMS = [
     {"Time": "07:31", "Tool": "ETCH-03", "Severity": "Critical", "Message": "Temperature interlock"},
 ]
 
+def latest_equipment_state(db_path, tool):
+    """status_values에서 가장 최근 EquipmentState(SVID 101)를 읽어옵니다.
+    없거나 읽을 수 없으면 None을 돌려줍니다."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = _read_tool_table(conn, "status_values", tool)
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return None
+    if rows is None or rows.empty:
+        return None
+    rows = rows[rows["name"] == "EquipmentState"]
+    if rows.empty:
+        return None
+    latest = str(rows.sort_values("ts").iloc[-1]["value"]).strip()
+    if latest.startswith('<A "') and latest.endswith('">'):
+        latest = latest[4:-2]
+    return latest
+
+def heartbeat_state(db_path, tool):
+    """Freshness of the host heartbeat for a tool.
+
+    Returns ("missing", None) when the heartbeats table does not exist yet
+    (older host), ("none", None) when it exists but this tool has no rows,
+    or ("ok", latest_ts) with the newest heartbeat timestamp.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT MAX(ts) FROM heartbeats WHERE tool = ?", (tool,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return ("missing", None)
+    if row is None or row[0] is None:
+        return ("none", None)
+    return ("ok", pd.Timestamp(row[0]))
+
+
+def latest_connection_event(db_path, tool):
+    """Most recent connection event ("connected"/"disconnected") for a tool.
+
+    Returns None when the table or rows do not exist yet (older DBs).
+    """
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT event FROM connection_events WHERE tool = ? ORDER BY ts DESC, rowid DESC LIMIT 1",
+                (tool,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
+def _age_text(seconds):
+    """Human age: 8s, 5m, 2h 13m."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+
+
+def comm_status(db_path, tool):
+    """Communication status for the top strip: (state, detail).
+
+    state is "Connected", "Disconnected", or "No data". Based on host
+    heartbeats (fresh = connected) with connection events as the
+    fallback for older hosts without a heartbeats table.
+    """
+    now = pd.Timestamp.now()
+    hb_state, hb_ts = heartbeat_state(db_path, tool)
+    event = latest_connection_event(db_path, tool)
+    if hb_state == "ok":
+        age = (now - hb_ts).total_seconds()
+        if event == "disconnected":
+            return ("Disconnected", "host recorded disconnect")
+        if age <= 75:
+            return ("Connected", f"heartbeat {_age_text(age)} ago")
+        return ("Disconnected", f"last heartbeat {_age_text(age)} ago")
+    if hb_state == "none":
+        if event == "connected":
+            return ("Disconnected", "no heartbeat yet")
+        if event == "disconnected":
+            return ("Disconnected", "host recorded disconnect")
+        return ("No data", "never connected")
+    # heartbeats table missing: older host, use connection events only
+    if event == "connected":
+        return ("Connected", "no heartbeat (older host)")
+    if event == "disconnected":
+        return ("Disconnected", "host recorded disconnect")
+    return ("No data", "never connected")
+
+
+_COMM_COLORS = {"Connected": "#22c55e", "Disconnected": "#ef4444", "No data": "#9ca3af"}
+
+
+def render_comm_strip(tools, selected=None):
+    """Top communication-status line: one cell per tool.
+
+    Rendered once, outside the tab fragments, so switching tabs never
+    swaps fragment trees (which left ghost cells behind). The selected
+    tool's cell is boxed when a tool tab is open.
+    """
+    with st.container(key="comm_strip"):
+        cols = st.columns(len(tools))
+        for col, tool in zip(cols, tools):
+            state, detail = comm_status(DB_PATH, tool)
+            color = _COMM_COLORS[state]
+            cell = (
+                f'<span style="color:{color};font-size:1.1em">●</span> '
+                f"<b>{tool}</b> — {state}<br>"
+                f'<span style="color:#9ca3af;font-size:0.85em">{detail}</span>')
+            if tool == selected:
+                cell = (f'<div style="border:1px solid #6b7280;border-radius:8px;'
+                        f'padding:6px 10px">{cell}</div>')
+            col.markdown(cell, unsafe_allow_html=True)
+    st.divider()
+
+
+@st.fragment(run_every=5)
+def comm_strip_fragment(view):
+    selected = view.upper() if view != "Overview" else None
+    render_comm_strip(TOOLS, selected=selected)
+
+
+def _alarm_stats(alarms_df, conn_events, first_ts, last_ts):
+    """Alarm time and still-active alarms, aware of connection sessions.
+
+    conn_events is a list of (ts, "connected"/"disconnected") for the tool.
+    A disconnect (or a reconnect) ends the equipment session: the equipment
+    restarts with alarms reset, so open SETs close at the boundary instead
+    of leaking into the next session as phantom active alarms.
+    Availability uses the union of alarm intervals over connected time,
+    so overlapping alarms cannot push it below 0.
+    Returns (alarm_seconds, connected_seconds, active_rows).
+    """
+    if not conn_events:
+        periods = [(first_ts, last_ts)]
+        boundaries = []
+    else:
+        periods = []
+        boundaries = []
+        start = None
+        for ts, ev in conn_events:
+            boundaries.append(ts)
+            if ev == "connected" and start is None:
+                start = ts
+            elif ev == "disconnected" and start is not None:
+                periods.append((start, ts))
+                start = None
+        if start is not None:
+            periods.append((start, last_ts))
+    connected_seconds = sum((b - a).total_seconds() for a, b in periods)
+
+    def clip(a, b):
+        """[a, b] intersected with the connected periods."""
+        pieces = []
+        for pa, pb in periods:
+            lo, hi = max(a, pa), min(b, pb)
+            if hi > lo:
+                pieces.append((lo, hi))
+        return pieces
+
+    intervals = []
+    open_sets = {}
+    timeline = []
+    if alarms_df is not None and len(alarms_df) > 0:
+        timeline += [(row["ts"], "alarm", row) for _, row in alarms_df.iterrows()]
+    timeline += [(ts, "boundary", None) for ts in boundaries]
+    timeline.sort(key=lambda x: x[0])
+    for ts, kind, row in timeline:
+        if kind == "boundary":
+            for rows in open_sets.values():
+                for r in rows:
+                    intervals += clip(r["ts"], ts)
+            open_sets = {}
+        elif row["state"] == "SET":
+            open_sets.setdefault(row["alid"], []).append(row)
+        elif row["state"] == "CLEAR" and open_sets.get(row["alid"]):
+            start_row = open_sets[row["alid"]].pop(0)
+            intervals += clip(start_row["ts"], row["ts"])
+    active_rows = [r for rows in open_sets.values() for r in rows]
+    for r in active_rows:
+        intervals += clip(r["ts"], last_ts)
+
+    alarm_seconds = 0.0
+    if intervals:
+        intervals.sort()
+        cur_a, cur_b = intervals[0]
+        for a, b in intervals[1:]:
+            if a <= cur_b:
+                cur_b = max(cur_b, b)
+            else:
+                alarm_seconds += (cur_b - cur_a).total_seconds()
+                cur_a, cur_b = a, b
+        alarm_seconds += (cur_b - cur_a).total_seconds()
+    return alarm_seconds, connected_seconds, active_rows
+
 
 def load_live_tool(db_path, tool):
     """Derive one tool's live state from the FabLink simulator DB.
@@ -59,6 +265,13 @@ def load_live_tool(db_path, tool):
             "SELECT ts, alid, name, state, alcd, text FROM alarms ORDER BY ts", conn)
         events_live = pd.read_sql_query(
             "SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM wafer_events", conn)
+    try:
+        conn_events_df = pd.read_sql_query(
+            "SELECT ts, event FROM connection_events WHERE tool = ? ORDER BY ts, rowid",
+            conn, params=(tool,))
+        conn_events = [(pd.to_datetime(r["ts"]), r["event"]) for _, r in conn_events_df.iterrows()]
+    except sqlite3.OperationalError:
+        conn_events = []
     conn.close()
 
     has_alarms = len(alarms_live) > 0
@@ -78,29 +291,31 @@ def load_live_tool(db_path, tool):
         first_ts = event_first if first_ts is None else min(first_ts, event_first)
         last_ts = event_last if last_ts is None else max(last_ts, event_last)
 
-    # Pair each SET with the next CLEAR for the same alarm.
-    open_sets = {}
-    alarm_seconds = 0.0
-    active_rows = []
-    if has_alarms:
-        for _, row in alarms_live.iterrows():
-            if row["state"] == "SET":
-                open_sets.setdefault(row["alid"], []).append(row)
-            elif row["state"] == "CLEAR" and open_sets.get(row["alid"]):
-                start = open_sets[row["alid"]].pop(0)
-                alarm_seconds += (row["ts"] - start["ts"]).total_seconds()
-        active_rows = [row for rows in open_sets.values() for row in rows]
-        for row in active_rows:
-            alarm_seconds += (last_ts - row["ts"]).total_seconds()
-
-    span = (last_ts - first_ts).total_seconds()
-    availability = round((1 - alarm_seconds / span) * 100, 1) if span >= 60 else None
+    # Alarm time = union of alarm intervals over connected time (see
+    # _alarm_stats). Overlapping alarms and stale SETs from earlier
+    # sessions no longer inflate it past 100%.
+    alarm_seconds, connected_seconds, active_rows = _alarm_stats(
+        alarms_live if has_alarms else None, conn_events, first_ts, last_ts)
+    availability = None
+    if connected_seconds >= 60:
+        availability = round(max(0.0, min(100.0, (1 - alarm_seconds / connected_seconds) * 100)), 1)
 
     now = pd.Timestamp.now()
-    if len(active_rows) > 0:
+    hb_state, hb_ts = heartbeat_state(db_path, tool)
+    # Disconnected when the host recorded a disconnect, or when heartbeats
+    # stopped (host down / tool wedged). A missing heartbeats table means
+    # an older host, so fall back to connection events only.
+    heartbeat_stale = hb_state == "none" or (
+        hb_state == "ok" and (now - hb_ts).total_seconds() > 75)
+    if latest_connection_event(db_path, tool) == "disconnected" or heartbeat_stale:
+        # The host lost this tool; alarm/running data would be stale.
+        status = "Disconnected"
+    elif len(active_rows) > 0:
         status = "Alarm"
     elif (now - last_ts).total_seconds() <= 120:
         status = "Running"
+    elif latest_equipment_state(db_path, tool) == "Stopped":
+        status = "Stopped"
     else:
         status = "Idle"
 
@@ -108,8 +323,11 @@ def load_live_tool(db_path, tool):
     recent_rows = []
     if has_alarms:
         for _, row in alarms_live.sort_values("ts", ascending=False).head(5).iterrows():
-            category = int(row["alcd"]) & 0x7F
-            severity = "Critical" if category in (1, 2, 8, 16) else "Warning"
+            if row["state"] == "CLEAR":
+                severity = "Cleared"  # a cleared alarm has no severity anymore
+            else:
+                category = int(row["alcd"]) & 0x7F
+                severity = "Critical" if category in (1, 2, 8, 16) else "Warning"
             recent_rows.append({
                 "Time": row["ts"].strftime("%H:%M"),
                 "Tool": tool,
@@ -155,7 +373,7 @@ def _sync_view_to_tool():
 # --- Sidebar, upper part: Fab - Overview ---
 st.sidebar.header("Fab - Overview")
 tool_filter = st.sidebar.selectbox("Tool", TOOL_OPTIONS, key="sidebar_tool", on_change=_sync_tool_to_view)
-severity = st.sidebar.selectbox("Severity", ["All", "Critical", "Warning"])
+severity = st.sidebar.selectbox("Severity", ["All", "Critical", "Warning", "Cleared"])
 
 # --- Sidebar, lower part: Live Chart (only while viewing a tool tab) ---
 if tool_filter != "All Tools":
@@ -166,7 +384,7 @@ else:
     chart_param = "pressure_mtorr"
 
 
-@st.fragment(run_every=10)
+@st.fragment(run_every=5)
 def render_overview():
     """Overview tab. Re-reads the FabLink DB every 10 seconds so
     the tools stay live without clicking anything."""
@@ -196,8 +414,12 @@ def render_overview():
     if severity != "All":
         filtered = filtered[filtered["Severity"] == severity]
 
-    if live_tools:
-        st.caption(f"{', '.join(sorted(live_tools))} connected live. Others show sample data. This tab refreshes every 10 seconds.")
+    connected_tools = {t for t, live in live_by_tool.items()
+                       if live and live["status"] != "Disconnected"}
+    if connected_tools:
+        st.caption(f"{', '.join(sorted(connected_tools))} connected live. This tab refreshes every 10 seconds.")
+    elif live_tools:
+        st.caption("No tools connected right now — showing last recorded data. This tab refreshes every 10 seconds.")
     else:
         st.caption("FabLink simulator is not running — showing sample data. Start equipment_sim.py and host.py to connect it live.")
 
@@ -215,7 +437,18 @@ def render_overview():
     st.dataframe(filtered, width="stretch", hide_index=True)
 
     st.subheader("Availability by Tool")
-    st.bar_chart(tools_df.set_index("Tool")["Availability (%)"], width="stretch")
+    avail_chart = (
+        alt.Chart(tools_df)
+        .mark_bar()
+        .encode(
+            x=alt.X("Tool:N", title="Tool"),
+            y=alt.Y("Availability (%):Q", title="Availability (%)",
+                    scale=alt.Scale(domain=[0, 100])),
+            tooltip=["Tool:N", "Availability (%):Q"],
+        )
+        .interactive()
+    )
+    st.altair_chart(avail_chart, width="stretch")
 
 
 def render_tool_overview(tool, note="No live data linked yet — showing sample data."):
@@ -235,7 +468,7 @@ def render_tool_overview(tool, note="No live data linked yet — showing sample 
     else:
         st.write("No alarms for this tool.")
 
-
+@st.fragment(run_every=5)
 def render_tool_tab(tool):
     """One tool's tab: live overview + live SECS/GEM data, or sample overview if not linked."""
     live = load_live_tool(DB_PATH, tool)
@@ -249,6 +482,52 @@ def render_tool_tab(tool):
     c1.metric("Status", live["status"])
     c2.metric("Availability", f"{live['availability']}%" if live["availability"] is not None else "—")
     c3.metric("Active Alarms", live["active_alarms"])
+
+    st.subheader("Current Status (S1F3)")
+    st.write("Last status snapshot from the host. Type STATUS in the host terminal to refresh it.")
+    status_live = pd.DataFrame()
+    if DB_PATH.exists():
+        try:
+            with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+                status_live = _read_tool_table(conn, "status_values", tool)
+        except sqlite3.OperationalError:
+            status_live = pd.DataFrame()
+    if len(status_live) > 0:
+        latest_ts = status_live["ts"].max()
+        latest = status_live[status_live["ts"] == latest_ts].sort_values("svid")
+        st.write(f"Snapshot at {latest_ts}")
+        cols = st.columns(4)
+        for col, (_, row) in zip(cols, latest.iterrows()):
+            col.metric(row["name"], row["value"])
+    else:
+        st.write("No status snapshot yet. Type STATUS in the host terminal.")
+
+    st.subheader("Recipes (S7F19 + S7F5)")
+    st.write("Recipe list from the equipment. Click BODIES in the host GUI (or type RECIPE <PPID> in the host terminal) to load the bodies.")
+    pp_df = pd.DataFrame()
+    body_df = pd.DataFrame()
+    if DB_PATH.exists():
+        try:
+            with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+                pp_df = _read_tool_table(conn, "process_programs", tool)
+        except sqlite3.OperationalError:
+            pp_df = pd.DataFrame()
+        try:
+            with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+                body_df = _read_tool_table(conn, "recipe_bodies", tool)
+        except sqlite3.OperationalError:
+            body_df = pd.DataFrame()
+    bodies = {}
+    if len(body_df) > 0:
+        latest_bodies = body_df.sort_values("ts", ascending=False).drop_duplicates("ppid")
+        bodies = dict(zip(latest_bodies["ppid"], latest_bodies["ppbody"]))
+    if len(pp_df) > 0:
+        latest_ts = pp_df["ts"].max()
+        latest = pp_df[pp_df["ts"] == latest_ts]
+        rows = [{"Recipe": r["ppid"], "Body": bodies.get(r["ppid"], "—")} for _, r in latest.iterrows()]
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    else:
+        st.info("No recipe list yet. Type RECIPES in the host terminal.")
 
     st.subheader("FabLink Live — SECS/GEM Messages")
     st.write("Shows the real messages logged by host.py into the SQLite database.")
@@ -269,10 +548,27 @@ def render_tool_tab(tool):
     events_live["ts"] = pd.to_datetime(events_live["ts"])
 
     # --- Pair SET/CLEAR to compute MTTR and active alarms ---
+    # A disconnect/reconnect ends the equipment session (alarms reset),
+    # so open SETs are dropped at the boundary: they neither pair with a
+    # later CLEAR nor count as still active.
+    boundary_ts = []
+    if DB_PATH.exists():
+        try:
+            with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+                ce_df = _read_tool_table(conn, "connection_events", tool)
+            if len(ce_df) > 0:
+                boundary_ts = sorted(pd.to_datetime(ce_df["ts"]))
+        except sqlite3.OperationalError:
+            boundary_ts = []
     open_sets = {}
     mttr_records = []
-    for _, row in alarms_live.sort_values("ts").iterrows():
-        if row["state"] == "SET":
+    timeline = [(row["ts"], "alarm", row) for _, row in alarms_live.iterrows()]
+    timeline += [(ts, "boundary", None) for ts in boundary_ts]
+    timeline.sort(key=lambda x: x[0])
+    for ts, kind, row in timeline:
+        if kind == "boundary":
+            open_sets = {}
+        elif row["state"] == "SET":
             open_sets.setdefault(row["alid"], []).append(row["ts"])
         elif row["state"] == "CLEAR" and open_sets.get(row["alid"]):
             start = open_sets[row["alid"]].pop(0)
@@ -296,7 +592,12 @@ def render_tool_tab(tool):
 
     st.subheader("Alarms from Equipment (S5F1)")
     if len(alarms_live) > 0:
-        st.dataframe(alarms_live.head(20), width="stretch", hide_index=True)
+        alarms_view = alarms_live.head(20).copy()
+        alarms_view["severity"] = [
+            "Cleared" if s == "CLEAR" else ("Critical" if (int(a) & 0x7F) in (1, 2, 8, 16) else "Warning")
+            for s, a in zip(alarms_view["state"], alarms_view["alcd"])
+        ]
+        st.dataframe(alarms_view, width="stretch", hide_index=True)
     else:
         st.write("No alarms logged yet.")
 
@@ -336,6 +637,19 @@ def render_tool_tab(tool):
     else:
         st.write("No wafer events logged yet.")
 
+    st.subheader("Connection Events")
+    conn_events = pd.DataFrame()
+    if DB_PATH.exists():
+        try:
+            with sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True) as conn:
+                conn_events = _read_tool_table(conn, "connection_events", tool)
+        except sqlite3.OperationalError:
+            conn_events = pd.DataFrame()
+    if len(conn_events) > 0:
+        st.dataframe(conn_events.head(10), width="stretch", hide_index=True)
+    else:
+        st.write("No connection events yet (needs the updated host.py).")
+
     st.subheader("Remote Commands (S2F41)")
     if len(commands_live) > 0:
         st.dataframe(commands_live.head(20), width="stretch", hide_index=True)
@@ -343,17 +657,24 @@ def render_tool_tab(tool):
         st.write("No remote commands sent yet. Type START or STOP in the host terminal.")
 
 
+# --- Communication status: top line, always mounted (own fragment) ---
+comm_strip_fragment(st.session_state.get("active_view", "Overview"))
+
 # --- Tab bar (button-style tabs; the sidebar Tool switches them) ---
 view = st.radio("View", VIEWS, horizontal=True, key="active_view",
                 label_visibility="collapsed", on_change=_sync_view_to_tool)
 
-if view == "Overview":
-    render_overview()
-elif view == "Etch-01":
-    render_tool_tab("ETCH-01")
-elif view == "Etch-02":
-    render_tool_tab("ETCH-02")
-elif view == "Etch-03":
-    render_tool_tab("ETCH-03")
-elif view == "Etch-04":
-    render_tool_tab("ETCH-04")
+# --- Content frame: this part scrolls on its own, so the title and
+#     the tab bar above stay visible while you scroll through a tab. ---
+content = st.container(height = 800)
+with content:
+    if view == "Overview":
+        render_overview()
+    elif view == "Etch-01":
+        render_tool_tab("ETCH-01")
+    elif view == "Etch-02":
+        render_tool_tab("ETCH-02")
+    elif view == "Etch-03":
+        render_tool_tab("ETCH-03")
+    elif view == "Etch-04":
+        render_tool_tab("ETCH-04")
