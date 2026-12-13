@@ -1,6 +1,6 @@
 # Fab Tool Monitoring Dashboard
 
-A Streamlit dashboard for real-time monitoring of semiconductor etch tools, built on 25+ years of experience in equipment software and factory automation (SECS/GEM, EDA, recipe management, MTTR reduction) at Applied Materials.
+A Streamlit dashboard for real-time monitoring of semiconductor etch tools, built on 30 years of experience in equipment software and factory automation (SECS/GEM, EDA, recipe management, MTTR reduction) at Applied Materials (1995–2025).
 
 The dashboard reads live data from **FabLink**, a SECS/GEM equipment simulator + host (HSMS) that models four etch tools (ETCH-01 – ETCH-04) with alarms, wafer events, remote commands, status variables, and recipe management. When the FabLink database is not available, the dashboard falls back to sample data so the UI can be explored standalone.
 
